@@ -43,6 +43,9 @@ fi
 
 name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
 name="${name%.}"
+if [ -n "${MOCK_DNS_LOG:-}" ]; then
+  printf '%s %s\n' "$type" "$name" >>"$MOCK_DNS_LOG"
+fi
 fixture="${MOCK_DNS_DIR}/${type}_${name}"
 
 status="NOERROR"

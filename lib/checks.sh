@@ -1,7 +1,163 @@
 # shellcheck shell=bash
 # SPF, DKIM, and DMARC checks. MX is reported as context for the domain.
 
-DEFAULT_DKIM_SELECTORS="google selector1 selector2 default k1 s1 s2"
+DEFAULT_DKIM_SELECTORS=(google selector1 selector2 default k1 s1 s2)
+
+spf_terms() {
+  local record="$1"
+  local term
+  # Record text is split on whitespace only; globbing is disabled by the CLI.
+  for term in $record; do
+    printf '%s\n' "$term"
+  done
+}
+
+spf_normalize() {
+  local term="$1"
+  case "$term" in
+    [+\-~?]*) term="${term:1}" ;;
+  esac
+  tolower "$term"
+}
+
+spf_note_error() {
+  SPF_HARD_ERRORS+=("$1")
+}
+
+spf_note_dns() {
+  SPF_DNS_ERRORS+=("$1")
+}
+
+spf_fetch_record() {
+  # Sets SPF_FETCH_STATUS and SPF_FETCH_RECORD for one domain's SPF TXT.
+  local name="$1"
+  local records count
+  SPF_FETCH_STATUS=""
+  SPF_FETCH_RECORD=""
+  dns_query TXT "$name"
+  case "$DNS_STATUS" in
+    error:*)
+      SPF_FETCH_STATUS="dns"
+      return 0
+      ;;
+    nxdomain | nodata)
+      SPF_FETCH_STATUS="missing"
+      return 0
+      ;;
+  esac
+  records="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=spf1([[:space:]]|$)' || true)"
+  count="$(printf '%s\n' "$records" | grep -c . || true)"
+  case "$count" in
+    '' | *[!0-9]*) count=0 ;;
+  esac
+  if [ "$count" -eq 0 ]; then
+    SPF_FETCH_STATUS="missing"
+  elif [ "$count" -gt 1 ]; then
+    SPF_FETCH_STATUS="duplicate"
+  else
+    SPF_FETCH_STATUS="ok"
+    SPF_FETCH_RECORD="$records"
+  fi
+}
+
+spf_walk() {
+  local record="$1"
+  local origin="$2"
+  local term norm target valid
+  local redirect=""
+  local saw_all=0
+
+  case " ${SPF_STACK} " in
+    *" ${origin} "*)
+      spf_note_error "SPF include/redirect loop at ${origin}"
+      return 0
+      ;;
+  esac
+  SPF_STACK="${SPF_STACK} ${origin}"
+
+  while IFS= read -r term; do
+    [ -n "$term" ] || continue
+    norm="$(spf_normalize "$term")"
+    case "$norm" in
+      v=spf1) continue ;;
+      all)
+        if [ "$saw_all" -eq 0 ]; then
+          case "$term" in
+            +all | all) SPF_ALL="+all" ;;
+            -all) SPF_ALL="-all" ;;
+            '~all') SPF_ALL="~all" ;;
+            '?all') SPF_ALL="?all" ;;
+            *) SPF_ALL="+all" ;;
+          esac
+          # Qualifier was stripped for matching; recover it from the original term.
+          case "$(tolower "$term")" in
+            -all) SPF_ALL="-all" ;;
+            '~all') SPF_ALL="~all" ;;
+            '?all') SPF_ALL="?all" ;;
+            +all | all) SPF_ALL="+all" ;;
+          esac
+          saw_all=1
+        fi
+        break
+        ;;
+      ptr | ptr:*)
+        SPF_PTR=1
+        SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
+        ;;
+      a | a:* | a/* | mx | mx:* | mx/* | exists:*)
+        SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
+        ;;
+      include:*)
+        SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
+        target="${norm#include:}"
+        target="${target%.}"
+        is_spf_target "$target"
+        valid=$?
+        if [ "$valid" -eq 2 ]; then
+          spf_note_error "SPF include uses a macro this checker does not expand: ${target}"
+          continue
+        elif [ "$valid" -ne 0 ]; then
+          spf_note_error "SPF include target is not a valid domain: ${target}"
+          continue
+        fi
+        if [ "$SPF_LOOKUPS" -gt 10 ]; then
+          continue
+        fi
+        spf_fetch_record "$target"
+        case "$SPF_FETCH_STATUS" in
+          dns) spf_note_dns "Could not follow SPF include:${target} — ${DNS_STATUS#error:}" ;;
+          missing) spf_note_error "SPF include:${target} has no SPF record" ;;
+          duplicate) spf_note_error "SPF include:${target} publishes more than one SPF record" ;;
+          ok) spf_walk "$SPF_FETCH_RECORD" "$target" ;;
+        esac
+        ;;
+      redirect=*)
+        redirect="${norm#redirect=}"
+        redirect="${redirect%.}"
+        ;;
+    esac
+  done < <(spf_terms "$record")
+
+  if [ "$saw_all" -eq 0 ] && [ -n "$redirect" ]; then
+    SPF_REDIRECT="$redirect"
+    SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
+    is_spf_target "$redirect"
+    valid=$?
+    if [ "$valid" -eq 2 ]; then
+      spf_note_error "SPF redirect uses a macro this checker does not expand: ${redirect}"
+    elif [ "$valid" -ne 0 ]; then
+      spf_note_error "SPF redirect target is not a valid domain: ${redirect}"
+    elif [ "$SPF_LOOKUPS" -le 10 ]; then
+      spf_fetch_record "$redirect"
+      case "$SPF_FETCH_STATUS" in
+        dns) spf_note_dns "Could not follow SPF redirect=${redirect} — ${DNS_STATUS#error:}" ;;
+        missing) spf_note_error "SPF redirect=${redirect} has no SPF record" ;;
+        duplicate) spf_note_error "SPF redirect=${redirect} publishes more than one SPF record" ;;
+        ok) spf_walk "$SPF_FETCH_RECORD" "$redirect" ;;
+      esac
+    fi
+  fi
+}
 
 check_mx() {
   SECTION="MX records"
@@ -11,7 +167,18 @@ check_mx() {
     error:*) dns_error_warn "MX records" ;;
     nxdomain) fail "Domain ${DOMAIN} does not exist in DNS (NXDOMAIN) — check the spelling" ;;
     nodata)
-      fail "No MX records — this domain cannot receive mail. If it should, publish the mail provider MX records; if it never sends or receives mail, publish a null MX (0 .) and a strict SPF/DMARC policy"
+      local implicit=0
+      dns_query A "$DOMAIN"
+      [ "$DNS_STATUS" = "ok" ] && implicit=1
+      if [ "$implicit" -eq 0 ]; then
+        dns_query AAAA "$DOMAIN"
+        [ "$DNS_STATUS" = "ok" ] && implicit=1
+      fi
+      if [ "$implicit" -eq 1 ]; then
+        warn "No MX records, but the domain has an address record. Receivers may fall back to that address as an implicit MX; publish explicit MX records if the domain receives mail"
+      else
+        fail "No MX records and no address record — this domain cannot receive mail. If it should, publish the mail provider MX records; if it never sends or receives mail, publish a null MX (0 .) and a strict SPF/DMARC policy"
+      fi
       ;;
     ok)
       local mx_list
@@ -26,246 +193,441 @@ check_mx() {
   say ""
 }
 
-spf_lookup_count() {
-  # Count DNS-querying mechanisms, following include: and redirect= up to the RFC 7208 limit.
-  local record="$1"
-  local depth="$2"
-  local visited="$3"
-  local count=0
-  local mech target nested
-
-  if [ "$depth" -gt 10 ]; then
-    printf '%s' "$count"
-    return 0
-  fi
-
-  for mech in $record; do
-    case "$mech" in
-      include:*)
-        count=$((count + 1))
-        target="${mech#include:}"
-        target="$(tolower "${target%.}")"
-        case " ${visited} " in
-          *" ${target} "*) continue ;;
-        esac
-        dns_query TXT "$target"
-        if [ "$DNS_STATUS" = "ok" ]; then
-          nested="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=spf1([[:space:]]|$)' | head -n1 || true)"
-          if [ -n "$nested" ]; then
-            count=$((count + $(spf_lookup_count "$nested" $((depth + 1)) "${visited} ${target}")))
-          fi
-        fi
-        ;;
-      redirect=*)
-        count=$((count + 1))
-        target="${mech#redirect=}"
-        target="$(tolower "${target%.}")"
-        case " ${visited} " in
-          *" ${target} "*) continue ;;
-        esac
-        dns_query TXT "$target"
-        if [ "$DNS_STATUS" = "ok" ]; then
-          nested="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=spf1([[:space:]]|$)' | head -n1 || true)"
-          if [ -n "$nested" ]; then
-            count=$((count + $(spf_lookup_count "$nested" $((depth + 1)) "${visited} ${target}")))
-          fi
-        fi
-        ;;
-      exists:* | a | a:* | a/* | mx | mx:* | mx/* | ptr | ptr:*)
-        count=$((count + 1))
-        ;;
-    esac
-  done
-  printf '%s' "$count"
-}
-
 check_spf() {
   SECTION="SPF"
   say "SPF (which servers may send mail as this domain)"
-  dns_query TXT "$DOMAIN"
-  case "$DNS_STATUS" in
-    error:*)
+  spf_fetch_record "$DOMAIN"
+  case "$SPF_FETCH_STATUS" in
+    dns)
       dns_error_warn "SPF"
       say ""
       return 0
       ;;
-    nxdomain)
-      fail "Domain does not exist (NXDOMAIN) — no SPF possible"
+    missing)
+      if [ "$DNS_STATUS" = "nxdomain" ]; then
+        fail "Domain does not exist (NXDOMAIN) — no SPF possible"
+      else
+        fail "No SPF record (v=spf1 ...) at ${DOMAIN} — receivers cannot verify senders, so spoofed mail is harder to spot and real mail is more likely to land in spam"
+      fi
+      say ""
+      return 0
+      ;;
+    duplicate)
+      local spf_records spf_count
+      spf_records="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=spf1([[:space:]]|$)' || true)"
+      spf_count="$(printf '%s\n' "$spf_records" | grep -c . || true)"
+      fail "${spf_count} SPF records found — SPF allows exactly one; receivers may treat this as a permanent error (permerror). Merge them into a single record"
+      while IFS= read -r record; do
+        [ -n "$record" ] && info "$record"
+      done <<<"$spf_records"
       say ""
       return 0
       ;;
   esac
 
-  local spf_records spf_count spf lookups ptr all_mech mech
-  spf_records="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=spf1([[:space:]]|$)' || true)"
-  spf_count="$(printf '%s\n' "$spf_records" | grep -c . || true)"
-  case "$spf_count" in
-    '' | *[!0-9]*) spf_count=0 ;;
-  esac
+  local spf err
+  spf="$SPF_FETCH_RECORD"
+  info "SPF: ${spf}"
+  SPF_LOOKUPS=0
+  SPF_PTR=0
+  SPF_ALL=""
+  SPF_REDIRECT=""
+  SPF_STACK=""
+  SPF_HARD_ERRORS=()
+  SPF_DNS_ERRORS=()
+  spf_walk "$spf" "$DOMAIN"
 
-  if [ "$spf_count" -eq 0 ]; then
-    fail "No SPF record (v=spf1 ...) at ${DOMAIN} — receivers cannot verify senders, so spoofed mail is harder to spot and real mail is more likely to land in spam"
-  elif [ "$spf_count" -gt 1 ]; then
-    fail "${spf_count} SPF records found — SPF allows exactly one; receivers may treat this as a permanent error (permerror). Merge them into a single record"
-    printf '%s\n' "$spf_records" | while IFS= read -r record; do
-      info "$record"
+  if [ "${#SPF_HARD_ERRORS[@]}" -gt 0 ]; then
+    for err in "${SPF_HARD_ERRORS[@]}"; do
+      fail "$err"
     done
-  else
-    spf="$spf_records"
-    info "SPF: ${spf}"
-    ptr=0
-    all_mech=""
-    for mech in $spf; do
-      case "$mech" in
-        v=spf1) ;;
-        +all | all) all_mech="+all" ;;
-        -all) all_mech="-all" ;;
-        '~all') all_mech="~all" ;;
-        '?all') all_mech="?all" ;;
-        ptr | ptr:*) ptr=1 ;;
-      esac
+  fi
+  if [ "${#SPF_DNS_ERRORS[@]}" -gt 0 ]; then
+    for err in "${SPF_DNS_ERRORS[@]}"; do
+      warn "$err"
     done
-    lookups="$(spf_lookup_count "$spf" 0 "$DOMAIN")"
-    case "$all_mech" in
-      "+all") fail "SPF ends in +all — that authorizes every server on the internet to send as this domain. Remove it; end with -all (or ~all while testing)" ;;
-      "?all") warn "SPF ends in ?all (neutral) — it tells receivers nothing. Move to ~all, then -all once every legitimate sender is listed" ;;
+  fi
+
+  if [ "$SPF_LOOKUPS" -gt 10 ]; then
+    fail "SPF needs ${SPF_LOOKUPS} DNS lookups (include/a/mx/ptr/exists/redirect, including nested lookups) — over the 10-lookup limit, receivers return permerror and SPF effectively breaks"
+  fi
+
+  if [ "${#SPF_HARD_ERRORS[@]}" -eq 0 ] && [ "${#SPF_DNS_ERRORS[@]}" -eq 0 ]; then
+    case "$SPF_ALL" in
+      "+all") fail "SPF uses +all — that authorizes every server on the internet to send as this domain. Remove it; end with -all (or ~all while testing)" ;;
+      "?all") warn "SPF uses ?all (neutral) — it tells receivers nothing. Move to ~all, then -all once every legitimate sender is listed" ;;
       "~all") ok "SPF present, ends in ~all (softfail) — reasonable while rolling out; move to -all once DMARC reports show no legitimate sender is missing" ;;
       "-all") ok "SPF present, ends in -all (hard fail for unlisted senders) — the strict, finished state" ;;
-      "") warn "SPF present but has no 'all' mechanism — add -all (or ~all while testing) so unlisted senders get a clear answer" ;;
+      "")
+        if [ -n "$SPF_REDIRECT" ]; then
+          warn "SPF has no 'all' mechanism and relies on redirect=${SPF_REDIRECT}, but that redirect did not yield a usable policy"
+        else
+          warn "SPF present but has no 'all' mechanism — add -all (or ~all while testing) so unlisted senders get a clear answer"
+        fi
+        ;;
     esac
-    if [ "$ptr" -eq 1 ]; then
-      warn "SPF uses the deprecated ptr mechanism — slow and unreliable; replace it with include/a/mx"
-    fi
-    if [ "$lookups" -gt 10 ]; then
-      warn "SPF needs about ${lookups} DNS lookups (include/a/mx/exists/redirect, including nested includes) — over the 10-lookup limit, receivers return permerror and SPF effectively breaks. Flatten or remove unused senders"
-    elif [ "$lookups" -ge 8 ]; then
-      info "SPF DNS lookups: about ${lookups} of the 10 allowed — little headroom for adding senders"
-    fi
+  fi
+  if [ "$SPF_PTR" -eq 1 ]; then
+    warn "SPF uses the deprecated ptr mechanism — slow and unreliable; replace it with include/a/mx"
+  fi
+  if [ "$SPF_LOOKUPS" -ge 8 ] && [ "$SPF_LOOKUPS" -le 10 ]; then
+    info "SPF DNS lookups: ${SPF_LOOKUPS} of the 10 allowed — little headroom for adding senders"
   fi
   say ""
+}
+
+dkim_tag() {
+  local record="$1"
+  local want="$2"
+  local part key value
+  local IFS=';'
+  for part in $record; do
+    key="$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$key" in
+      *=*)
+        value="${key#*=}"
+        key="${key%%=*}"
+        key="$(printf '%s' "$key" | sed 's/[[:space:]]*$//')"
+        value="$(printf '%s' "$value" | sed 's/^[[:space:]]*//')"
+        if [ "$(tolower "$key")" = "$want" ]; then
+          printf '%s' "$value"
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+check_one_dkim() {
+  local sel="$1"
+  local named="$2"
+  local rec key_type key_value testing verdict bits
+  dns_query TXT "${sel}._domainkey.${DOMAIN}"
+  case "$DNS_STATUS" in
+    error:*)
+      warn "Could not check DKIM selector ${sel} — ${DNS_STATUS#error:}"
+      DKIM_ERRORS=$((DKIM_ERRORS + 1))
+      return 0
+      ;;
+    nxdomain | nodata)
+      if [ "$named" -eq 1 ]; then
+        fail "Named DKIM selector ${sel} has no TXT record at ${sel}._domainkey.${DOMAIN}"
+      fi
+      return 0
+      ;;
+  esac
+
+  rec="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '(^|;)[[:space:]]*v=DKIM1|(^|;)[[:space:]]*[pk]=' | head -n1 || true)"
+  if [ -z "$rec" ]; then
+    if [ "$named" -eq 1 ]; then
+      fail "Named DKIM selector ${sel} has a TXT record that is not a DKIM key"
+    fi
+    return 0
+  fi
+
+  if ! dkim_tag "$rec" p >/dev/null; then
+    warn "DKIM selector ${sel} has no p= tag — that is not a revoked key; the record is incomplete"
+    return 0
+  fi
+  key_value="$(dkim_tag "$rec" p || true)"
+  key_type="$(dkim_tag "$rec" k || true)"
+  key_type="$(tolower "${key_type:-rsa}")"
+  testing="$(dkim_tag "$rec" t || true)"
+
+  if [ -z "$key_value" ]; then
+    warn "DKIM selector ${sel} has an empty p= (revoked key) — fine if retired deliberately; remove stale selectors to avoid confusion"
+    DKIM_REVOKED=$((DKIM_REVOKED + 1))
+    return 0
+  fi
+
+  verdict="$(python3 "${CHECKER_ROOT}/lib/dkim_key.py" "$key_type" "$key_value")"
+  case "$verdict" in
+    ok\ *)
+      bits="${verdict#ok }"
+      DKIM_FOUND=$((DKIM_FOUND + 1))
+      ok "DKIM public key found under selector ${sel} (${key_type}, ${bits}-bit)"
+      if [ "$key_type" = "rsa" ] && [ "$bits" -lt 2048 ]; then
+        warn "DKIM selector ${sel} uses a ${bits}-bit RSA key — rotate to 2048-bit keys in the mail provider"
+      fi
+      ;;
+    short)
+      DKIM_FOUND=$((DKIM_FOUND + 1))
+      warn "DKIM selector ${sel} uses an RSA key shorter than 1024 bits"
+      ;;
+    *)
+      warn "DKIM selector ${sel} publishes a ${key_type} key that could not be decoded"
+      ;;
+  esac
+  case ":${testing}:" in
+    *:y:*)
+      warn "DKIM selector ${sel} is in testing mode (t=y) — receivers are asked not to treat a failed signature as a hard failure"
+      ;;
+  esac
 }
 
 check_dkim() {
   SECTION="DKIM"
   say "DKIM (cryptographic signature on outgoing mail)"
-  local extra_note=""
-  if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
-    extra_note=" plus your --dkim-selector"
-  fi
-  info "Selectors cannot be listed from DNS; trying common names${extra_note}. A miss here is not proof DKIM is absent."
+  info "Selectors cannot be listed from DNS; trying common names. A miss here is not proof DKIM is absent."
 
-  local sel rec pval tried="" found="" revoked="" short="" errors=0 tried_count=0
-  local selectors=()
-  # shellcheck disable=SC2206
-  selectors=($DEFAULT_DKIM_SELECTORS)
-  if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
-    selectors+=("${CUSTOM_SELECTORS[@]}")
-  fi
-  for sel in "${selectors[@]}"; do
+  local sel tried="" 
+  local named
+  DKIM_FOUND=0
+  DKIM_REVOKED=0
+  DKIM_ERRORS=0
+
+  for sel in "${DEFAULT_DKIM_SELECTORS[@]}"; do
     case " ${tried} " in
       *" ${sel} "*) continue ;;
     esac
     tried="${tried} ${sel}"
-    tried_count=$((tried_count + 1))
-    dns_query TXT "${sel}._domainkey.${DOMAIN}"
-    case "$DNS_STATUS" in
-      error:*) errors=$((errors + 1)) ;;
-      ok)
-        rec="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '(^|;)[[:space:]]*v=DKIM1|(^|;)[[:space:]]*p=' | head -n1 || true)"
-        [ -n "$rec" ] || continue
-        pval="$(printf '%s' "$rec" | tr -d ' ' | sed -n 's/.*p=\([^;]*\).*/\1/p')"
-        if [ -z "$pval" ]; then
-          revoked="${revoked} ${sel}"
-        else
-          found="${found} ${sel}"
-          # Base64 length approximates key size: ~216 chars is 1024-bit, ~392 is 2048-bit.
-          if [ "${#pval}" -lt 300 ]; then
-            short="${short} ${sel}"
-          fi
+    named=0
+    if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
+      for custom in "${CUSTOM_SELECTORS[@]}"; do
+        if [ "$(tolower "$custom")" = "$sel" ]; then
+          named=1
         fi
-        ;;
-    esac
+      done
+    fi
+    check_one_dkim "$sel" "$named"
   done
 
-  if [ -n "$found" ]; then
-    ok "DKIM public key(s) found under selector(s):${found} — outgoing mail can be signed and verified"
-    if [ -n "$short" ]; then
-      warn "DKIM key(s) look short (probably 1024-bit) under selector(s):${short} — rotate to 2048-bit keys in the mail provider"
-    fi
-    if [ -n "$revoked" ]; then
-      warn "DKIM selector(s) with an empty p= (revoked key):${revoked} — fine if retired deliberately; remove stale selectors to avoid confusion"
-    fi
-  elif [ "$errors" -gt 0 ] && [ "$errors" -eq "$tried_count" ]; then
-    warn "Could not check DKIM — every selector query failed at the resolver. Retry, or use --server 8.8.8.8"
-  elif [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
-    fail "No DKIM key found under your selector(s) ${CUSTOM_SELECTORS[*]} (also tried:${tried}) — if that selector came from the provider, DKIM signing is not set up or DNS has not propagated"
-  else
-    warn "No DKIM key found under the common selectors tried (${tried# }). DKIM may still exist under a provider-specific selector — get it from the provider console or a sent message DKIM-Signature s= value, then re-run with --dkim-selector. If there is none, enable DKIM signing: unsigned mail increasingly lands in spam"
+  if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
+    for sel in "${CUSTOM_SELECTORS[@]}"; do
+      sel="$(tolower "$sel")"
+      case " ${tried} " in
+        *" ${sel} "*) continue ;;
+      esac
+      tried="${tried} ${sel}"
+      check_one_dkim "$sel" 1
+    done
+  fi
+
+  if [ "$DKIM_FOUND" -eq 0 ] && [ "$DKIM_REVOKED" -gt 0 ]; then
+    warn "Every DKIM key found under the selectors tried is revoked — publish a current key or remove the stale selectors"
+  elif [ "$DKIM_FOUND" -eq 0 ] && [ "$DKIM_ERRORS" -eq 0 ] && [ "${#CUSTOM_SELECTORS[@]}" -eq 0 ]; then
+    warn "No DKIM key found under the common selectors tried (${tried# }). DKIM may still exist under a provider-specific selector — get it from the provider console or a sent message DKIM-Signature s= value, then re-run with --dkim-selector"
   fi
   say ""
 }
 
-dmarc_tag() {
+dmarc_records_at() {
+  local name="$1"
+  dns_query TXT "_dmarc.${name}"
+  DMARC_LOOKUP_STATUS="$DNS_STATUS"
+  DMARC_LOOKUP_RECORDS=""
+  if [ "$DNS_STATUS" = "ok" ]; then
+    DMARC_LOOKUP_RECORDS="$(printf '%s\n' "$DNS_RECORDS" | grep -E '^[[:space:]]*v[[:space:]]*=[[:space:]]*DMARC1([[:space:]]*;|[[:space:]]*$)' || true)"
+  fi
+}
+
+dmarc_parse_tags() {
   local record="$1"
-  local key="$2"
-  printf '%s' "$record" | tr ';' '\n' | sed -n "s/^[[:space:]]*${key}=//p" | head -n1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+  local part key value
+  DMARC_TAGS_V=""
+  DMARC_TAGS_P=""
+  DMARC_TAGS_SP=""
+  DMARC_TAGS_NP=""
+  DMARC_TAGS_RUA=""
+  DMARC_TAGS_PCT=""
+  DMARC_TAGS_T=""
+  DMARC_TAGS_P_SET=0
+  local IFS=';'
+  for part in $record; do
+    part="$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$part" ] || continue
+    case "$part" in
+      *=*)
+        key="${part%%=*}"
+        value="${part#*=}"
+        key="$(tolower "$(printf '%s' "$key" | sed 's/[[:space:]]*$//')")"
+        value="$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$key" in
+          v) DMARC_TAGS_V="$value" ;;
+          p) DMARC_TAGS_P="$value"; DMARC_TAGS_P_SET=1 ;;
+          sp) DMARC_TAGS_SP="$value" ;;
+          np) DMARC_TAGS_NP="$value" ;;
+          rua) DMARC_TAGS_RUA="$value" ;;
+          pct) DMARC_TAGS_PCT="$value" ;;
+          t) DMARC_TAGS_T="$value" ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+valid_dmarc_policy() {
+  case "$1" in
+    none | quarantine | reject) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_rua() {
+  local list="$1"
+  local uri addr
+  local IFS=','
+  [ -n "$list" ] || return 1
+  for uri in $list; do
+    uri="$(printf '%s' "$uri" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$uri" in
+      mailto:*)
+        addr="${uri#mailto:}"
+        addr="${addr%%\?*}"
+        [[ "$addr" =~ ^[^@[:space:]]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || return 1
+        ;;
+      https://*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+parent_domain() {
+  local name="$1"
+  if [[ "$name" == *.* ]]; then
+    printf '%s' "${name#*.}"
+  fi
 }
 
 check_dmarc() {
   SECTION="DMARC policy"
   say "DMARC (what receivers should do with mail that fails SPF/DKIM)"
-  dns_query TXT "_dmarc.${DOMAIN}"
-  case "$DNS_STATUS" in
-    error:*)
-      dns_error_warn "DMARC"
-      say ""
-      return 0
-      ;;
-    nxdomain | nodata)
-      fail "No DMARC record at _dmarc.${DOMAIN} — receivers get no instruction for spoofed mail and you get no reports. Start with p=none and rua reporting, then tighten"
-      say ""
-      return 0
-      ;;
-  esac
 
-  local records count record policy pct rua sp
-  records="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '^v=DMARC1' || true)"
-  count="$(printf '%s\n' "$records" | grep -c . || true)"
-  case "$count" in
-    '' | *[!0-9]*) count=0 ;;
-  esac
+  local current="$DOMAIN"
+  local record="" source="" inherited=0
+  local queries=0
+  local count labels
 
-  if [ "$count" -eq 0 ]; then
-    fail "A TXT record exists at _dmarc.${DOMAIN} but it is not a DMARC record (no v=DMARC1) — receivers will ignore it"
-  elif [ "$count" -gt 1 ]; then
+  dmarc_records_at "$current"
+  if [ "$DMARC_LOOKUP_STATUS" = "error:"* ] || [[ "$DMARC_LOOKUP_STATUS" == error:* ]]; then
+    dns_error_warn "DMARC"
+    say ""
+    return 0
+  fi
+  count="$(printf '%s\n' "$DMARC_LOOKUP_RECORDS" | grep -c . || true)"
+  case "$count" in '' | *[!0-9]*) count=0 ;; esac
+  if [ "$count" -gt 1 ]; then
     fail "${count} DMARC records at _dmarc.${DOMAIN} — exactly one is allowed; receivers may ignore all of them. Keep one"
+    say ""
+    return 0
+  elif [ "$count" -eq 1 ]; then
+    record="$DMARC_LOOKUP_RECORDS"
+    source="$DOMAIN"
   else
-    record="$records"
-    info "DMARC: ${record}"
-    policy="$(dmarc_tag "$record" p)"
-    pct="$(dmarc_tag "$record" pct)"
-    rua="$(dmarc_tag "$record" rua)"
-    sp="$(dmarc_tag "$record" sp)"
+    # RFC 9989 DNS tree walk, bounded to 8 queries.
+    labels="$(awk -F. '{ print NF }' <<<"$DOMAIN")"
+    if [ "$labels" -gt 8 ]; then
+      current="$(printf '%s' "$DOMAIN" | awk -F. '{ out=$NF; for (i=NF-1; i>=NF-6; i--) out=$(i) "." out; print out }')"
+    else
+      current="$(parent_domain "$DOMAIN")"
+    fi
+    while [ -n "$current" ] && [ "$queries" -lt 7 ]; do
+      queries=$((queries + 1))
+      dmarc_records_at "$current"
+      if [[ "$DMARC_LOOKUP_STATUS" == error:* ]]; then
+        dns_error_warn "DMARC"
+        say ""
+        return 0
+      fi
+      count="$(printf '%s\n' "$DMARC_LOOKUP_RECORDS" | grep -c . || true)"
+      case "$count" in '' | *[!0-9]*) count=0 ;; esac
+      if [ "$count" -gt 1 ]; then
+        fail "${count} DMARC records at _dmarc.${current} — exactly one is allowed; receivers may ignore all of them"
+        say ""
+        return 0
+      elif [ "$count" -eq 1 ]; then
+        record="$DMARC_LOOKUP_RECORDS"
+        source="$current"
+        inherited=1
+        break
+      fi
+      current="$(parent_domain "$current")"
+    done
+  fi
+
+  if [ -z "$record" ]; then
+    fail "No DMARC record at _dmarc.${DOMAIN} or its parent domains — receivers get no instruction for spoofed mail and you get no reports. Start with p=none and rua reporting, then tighten"
+    say ""
+    return 0
+  fi
+
+  info "DMARC: ${record}"
+  dmarc_parse_tags "$record"
+  if [ "$DMARC_TAGS_V" != "DMARC1" ]; then
+    fail "DMARC version tag is '${DMARC_TAGS_V}', not DMARC1 — receivers will ignore the record"
+    say ""
+    return 0
+  fi
+
+  local policy
+  if [ "$DMARC_TAGS_P_SET" -eq 0 ]; then
+    policy="none"
+    warn "DMARC record has no p= tag — RFC 9989 treats a missing p as p=none"
+  elif ! valid_dmarc_policy "$DMARC_TAGS_P"; then
+    fail "DMARC policy p=${DMARC_TAGS_P} is not a standard value (none/quarantine/reject)"
+    policy=""
+  else
+    policy="$DMARC_TAGS_P"
+  fi
+
+  if [ -n "$DMARC_TAGS_SP" ] && ! valid_dmarc_policy "$DMARC_TAGS_SP"; then
+    fail "DMARC subdomain policy sp=${DMARC_TAGS_SP} is not a standard value (none/quarantine/reject)"
+  fi
+  if [ -n "$DMARC_TAGS_NP" ] && ! valid_dmarc_policy "$DMARC_TAGS_NP"; then
+    fail "DMARC non-existent-subdomain policy np=${DMARC_TAGS_NP} is not a standard value (none/quarantine/reject)"
+  fi
+
+  if [ "$inherited" -eq 1 ]; then
+    if [ -n "$DMARC_TAGS_SP" ] && valid_dmarc_policy "$DMARC_TAGS_SP"; then
+      policy="$DMARC_TAGS_SP"
+    fi
+    info "No DMARC record at _dmarc.${DOMAIN}; using the policy inherited from ${source}"
+  fi
+
+  local inherited_note=""
+  if [ "$inherited" -eq 1 ]; then
+    inherited_note=" (inherited from ${source})"
+  fi
+  if [ -n "$policy" ]; then
     case "$policy" in
-      reject) ok "DMARC policy p=reject — spoofed mail that fails alignment should be rejected. This is the finished state" ;;
-      quarantine) ok "DMARC policy p=quarantine — failing mail should go to spam/junk. Good; move to p=reject once reports are clean" ;;
-      none) warn "DMARC policy p=none — monitoring only: spoofed mail is still delivered. Read the rua reports, fix legitimate senders, then move to quarantine, then reject" ;;
-      "") fail "DMARC record has no p= policy tag — receivers will ignore it" ;;
-      *) warn "DMARC policy p=${policy} is not a standard value (none/quarantine/reject) — check the record" ;;
+      reject) ok "DMARC policy reject${inherited_note} — spoofed mail that fails alignment should be rejected" ;;
+      quarantine) ok "DMARC policy quarantine${inherited_note} — failing mail should go to spam/junk" ;;
+      none) warn "DMARC policy none${inherited_note} — monitoring only: spoofed mail is still delivered" ;;
     esac
-    SECTION="DMARC reporting"
-    if [ -n "$rua" ]; then
-      ok "Aggregate reports (rua) go to: ${rua} — make sure someone actually reads them"
+  fi
+
+  SECTION="DMARC reporting"
+  if [ -n "$DMARC_TAGS_RUA" ]; then
+    if valid_rua "$DMARC_TAGS_RUA"; then
+      ok "Aggregate reports (rua) go to: ${DMARC_TAGS_RUA} — make sure someone actually reads them"
     else
-      warn "No rua reporting address — there is no visibility into who sends as this domain or what is failing. Add rua=mailto:dmarc@${DOMAIN} or a DMARC report service"
+      fail "DMARC rua=${DMARC_TAGS_RUA} is not a mailto: or https: reporting URI"
     fi
-    if [ -n "$pct" ] && [ "$pct" != "100" ]; then
-      warn "DMARC pct=${pct} — policy applies to only ${pct}% of failing mail (a rollout step). Raise to 100 as confidence grows"
-    fi
-    if [ -n "$sp" ]; then
-      info "Subdomain policy sp=${sp}"
+  else
+    warn "No rua reporting address — there is no visibility into who sends as this domain or what is failing. Add rua=mailto:dmarc@${DOMAIN} or a DMARC report service"
+  fi
+
+  if [ -n "$DMARC_TAGS_PCT" ]; then
+    if [[ "$DMARC_TAGS_PCT" =~ ^[0-9]+$ ]] && [ "$DMARC_TAGS_PCT" -ge 0 ] && [ "$DMARC_TAGS_PCT" -le 100 ]; then
+      warn "DMARC pct=${DMARC_TAGS_PCT} is a legacy RFC 7489 tag; RFC 9989 replaces it with t=y or t=n"
     else
-      info "No sp= tag — subdomains inherit the p= policy above"
+      fail "DMARC pct=${DMARC_TAGS_PCT} is not an integer from 0 to 100"
+    fi
+  fi
+  if [ -n "$DMARC_TAGS_T" ]; then
+    case "$DMARC_TAGS_T" in
+      y) warn "DMARC t=y — testing mode: receivers are asked to apply a policy one level below p/sp" ;;
+      n) info "DMARC t=n — apply the published policy" ;;
+      *) fail "DMARC t=${DMARC_TAGS_T} is not y or n" ;;
+    esac
+  fi
+  if [ "$inherited" -eq 0 ]; then
+    if [ -n "$DMARC_TAGS_SP" ] && valid_dmarc_policy "$DMARC_TAGS_SP"; then
+      info "Subdomain policy sp=${DMARC_TAGS_SP}"
+    else
+      info "No valid sp= tag — subdomains inherit the p= policy above"
     fi
   fi
   say ""

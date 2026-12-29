@@ -5,24 +5,97 @@
 # It changes nothing and sends no mail.
 
 set -u
+set -f
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+resolve_root() {
+  local source="${BASH_SOURCE[0]}"
+  local dir
+  while [ -L "$source" ]; do
+    dir="$(cd "$(dirname "$source")" && pwd)"
+    source="$(readlink "$source")"
+    [[ "$source" != /* ]] && source="${dir}/${source}"
+  done
+  cd "$(dirname "$source")" && pwd
+}
+
+CHECKER_ROOT="$(resolve_root)"
 # shellcheck source=lib/common.sh
-. "${ROOT}/lib/common.sh"
+. "${CHECKER_ROOT}/lib/common.sh"
 # shellcheck source=lib/dns.sh
-. "${ROOT}/lib/dns.sh"
+. "${CHECKER_ROOT}/lib/dns.sh"
 # shellcheck source=lib/checks.sh
-. "${ROOT}/lib/checks.sh"
+. "${CHECKER_ROOT}/lib/checks.sh"
 # shellcheck source=lib/report.sh
-. "${ROOT}/lib/report.sh"
+. "${CHECKER_ROOT}/lib/report.sh"
 
 usage() {
-  cat <<'EOF'
+  local topic="${1:-all}"
+  case "$topic" in
+    spf)
+      cat <<'EOF'
+email-security-checker spf — check the SPF record
+
+Usage:
+  email-security-checker spf [options] <domain>
+
+Looks for exactly one v=spf1 TXT record. Mechanism names are
+case-insensitive, and +, -, ~, and ? qualifiers are ignored when
+counting lookups. Evaluation stops at the first all mechanism.
+redirect= is followed only when no all mechanism is present.
+include: and redirect= targets are validated before they are queried.
+A missing, duplicate, or looping include or redirect is a FAIL.
+More than 10 DNS-querying terms is a FAIL.
+
+Options: --server, --port, --json, --report, --force, --help
+EOF
+      ;;
+    dkim)
+      cat <<'EOF'
+email-security-checker dkim — check DKIM public keys
+
+Usage:
+  email-security-checker dkim [options] <domain>
+
+Looks for DKIM keys under common selectors (google, selector1,
+selector2, default, k1, s1, s2) and any --dkim-selector you pass.
+Selectors may contain dots. Each named selector is reported on its
+own: a missing named selector is a FAIL even if a common selector
+works, and a resolver failure is "could not check", not "missing".
+Tags are parsed separately. An empty p= is a revoked key. A missing
+p= is an incomplete record, not a revocation. RSA keys are decoded
+and flagged below 2048 bits. Ed25519 keys are checked as 32-byte
+keys, not as short RSA keys. t=y is reported as testing mode.
+
+Options: --dkim-selector, --server, --port, --json, --report, --force, --help
+EOF
+      ;;
+    dmarc)
+      cat <<'EOF'
+email-security-checker dmarc — check the DMARC policy
+
+Usage:
+  email-security-checker dmarc [options] <domain>
+
+Looks for exactly one DMARC record whose version tag is exactly
+v=DMARC1. Tags may have whitespace around =. If the domain has no
+record, the RFC 9989 DNS tree walk looks at parent domains and
+applies the inherited policy, naming the domain it came from.
+A missing p= is treated as p=none. p, sp, and np must be none,
+quarantine, or reject. rua must be a mailto: or https: URI.
+pct is accepted only as a legacy 0-100 value and is warned about.
+t must be y or n.
+
+Options: --server, --port, --json, --report, --force, --help
+EOF
+      ;;
+    *)
+      cat <<'EOF'
 email-security-checker — read-only SPF, DKIM, and DMARC checks
 
 Usage:
   email-security-checker [options] <domain>
   email-security-checker <command> [options] <domain>
+  email-security-checker <command> --help
 
 Commands:
   all      Check MX, SPF, DKIM, and DMARC (default)
@@ -30,38 +103,27 @@ Commands:
   dkim     Check DKIM public keys only
   dmarc    Check the DMARC policy and reporting only
 
-SPF looks for exactly one v=spf1 TXT record, the ending mechanism
-(+all, ?all, ~all, -all), the deprecated ptr mechanism, and the
-10-DNS-lookup limit, including nested include: and redirect= lookups.
-
-DKIM looks for public keys under common selectors (google, selector1,
-selector2, default, k1, s1, s2) and any --dkim-selector you pass.
-Selectors cannot be listed from DNS, so "no key found" means "not
-under the selectors tried." A selector you name that does not resolve
-is a FAIL; a discovery miss is a WARN. Empty p= is treated as a
-revoked key. A short public key is flagged as probably 1024-bit.
-
-DMARC looks for exactly one v=DMARC1 TXT record at _dmarc.<domain>,
-the p= policy (none, quarantine, reject), rua reporting, pct rollout,
-and the optional sp= subdomain policy.
+Run a command with --help for the rules that command applies.
 
 Options:
   --dkim-selector NAME   Extra DKIM selector to try (repeatable)
-  --server RESOLVER      Query this DNS resolver instead of the system default
+  --server RESOLVER      Query this DNS resolver and do not fall back to DoH
   --port PORT            Resolver port (useful with a local test resolver)
   --json                 Print machine-readable JSON
   --report FILE          Also write a Markdown report
+  --force                Allow --report to overwrite an existing file
   --version              Print the version
   -h, --help             Show this help
 
-If the system resolver returns an empty NOERROR with no SOA, the
-checker retries the lookup over DNS-over-HTTPS. Tests disable that
-fallback so they stay offline.
+If the system resolver returns an empty NOERROR with no SOA, and
+--server was not set, the checker retries over DNS-over-HTTPS
+(dns.google). An explicit --server is used as given.
 
 Exit codes:
-  0  no check failed
+  0  no check failed and every DNS query completed
   1  at least one check failed
   2  bad usage
+  3  inconclusive because one or more DNS queries failed
 
 Examples:
   email-security-checker example.com
@@ -70,14 +132,18 @@ Examples:
   email-security-checker dmarc --json example.com
   email-security-checker example.com --server 8.8.8.8 --report email.md
 EOF
+      ;;
+  esac
 }
 
 COMMAND="all"
 DOMAIN=""
 REPORT=""
+FORCE_REPORT=0
 CUSTOM_SELECTORS=()
 DNS_SERVER=""
 DNS_PORT=""
+HELP_REQUESTED=0
 
 need_value() {
   if [ $# -lt 2 ] || [ -z "${2}" ]; then
@@ -113,6 +179,10 @@ while [ $# -gt 0 ]; do
       fi
       shift
       ;;
+    --force)
+      FORCE_REPORT=1
+      shift
+      ;;
     --dkim-selector)
       need_value "$@"
       CUSTOM_SELECTORS+=("$2")
@@ -145,8 +215,8 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     -h | --help)
-      usage
-      exit 0
+      HELP_REQUESTED=1
+      shift
       ;;
     -*)
       echo "Unknown option: $1 (try --help)" >&2
@@ -163,9 +233,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$HELP_REQUESTED" -eq 1 ]; then
+  usage "$COMMAND"
+  exit 0
+fi
+
 if [ -z "$DOMAIN" ]; then
   echo "Usage: email-security-checker [spf|dkim|dmarc] [options] <domain>" >&2
   echo "Try --help for details." >&2
+  exit 2
+fi
+
+if [[ "$DOMAIN" == *$'\n'* || "$DOMAIN" == *$'\r'* ]]; then
+  echo "That does not look like a domain name: embedded newline" >&2
   exit 2
 fi
 
@@ -198,13 +278,19 @@ if [ -n "$DNS_PORT" ]; then
   fi
 fi
 
-if [ -n "$DNS_SERVER" ] && ! printf '%s' "$DNS_SERVER" | grep -qE '^[A-Za-z0-9.:-]+$'; then
-  echo "That does not look like a resolver address: ${DNS_SERVER}" >&2
-  exit 2
+if [ -n "$DNS_SERVER" ]; then
+  if [[ "$DNS_SERVER" == *$'\n'* || "$DNS_SERVER" == *$'\r'* ]] || ! printf '%s' "$DNS_SERVER" | grep -qE '^[A-Za-z0-9.:-]+$'; then
+    echo "That does not look like a resolver address: ${DNS_SERVER}" >&2
+    exit 2
+  fi
 fi
 
 if ! have dig; then
   echo "ERROR: dig is required (install dnsutils or bind-utils)" >&2
+  exit 2
+fi
+if ! have python3; then
+  echo "ERROR: python3 is required to validate DKIM keys" >&2
   exit 2
 fi
 
@@ -231,5 +317,8 @@ esac
 finish_report
 if [ "$FAIL_COUNT" -gt 0 ]; then
   exit 1
+fi
+if [ "$DNS_ERRORS" -gt 0 ]; then
+  exit 3
 fi
 exit 0

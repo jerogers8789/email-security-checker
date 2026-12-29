@@ -21,9 +21,9 @@ compute_score() {
   if [ "$FAIL_COUNT" -gt 0 ]; then
     RESULT="action-needed"
     RESULT_TEXT="Action needed — fix the FAIL items first, then work the warnings."
-  elif [ "$DNS_ERRORS" -gt 0 ] && [ "$PASS_COUNT" -eq 0 ]; then
-    RESULT="could-not-check"
-    RESULT_TEXT="Could not check — DNS queries failed at the resolver, so no record could be verified. This says nothing about the domain; retry from a network whose resolver answers MX/TXT queries, or use --server 8.8.8.8."
+  elif [ "$DNS_ERRORS" -gt 0 ]; then
+    RESULT="inconclusive"
+    RESULT_TEXT="Inconclusive — one or more DNS queries failed, so the result is not a clean bill of health. Retry, or query a public resolver with --server 8.8.8.8."
   elif [ "$WARN_COUNT" -gt 0 ]; then
     RESULT="mostly-good"
     RESULT_TEXT="Mostly good — no failures; review the warnings."
@@ -35,8 +35,8 @@ compute_score() {
   if [ "$SCORE" -lt "$SCORE_RAW" ]; then
     RESULT_TEXT="${RESULT_TEXT} Score capped at ${SCORE_CAP} (raw score ${SCORE_RAW}) until the FAIL items are fixed."
   fi
-  if [ "$DNS_ERRORS" -gt 0 ] && [ "$RESULT" != "could-not-check" ]; then
-    RESULT_TEXT="${RESULT_TEXT} (${DNS_ERRORS} DNS query failure(s) at the resolver — those checks are could-not-check, so treat this score as provisional.)"
+  if [ "$DNS_ERRORS" -gt 0 ] && [ "$RESULT" != "inconclusive" ]; then
+    RESULT_TEXT="${RESULT_TEXT} (${DNS_ERRORS} DNS query failure(s) at the resolver — treat this score as provisional.)"
   fi
   TOTAL=$total
 }
@@ -51,6 +51,10 @@ write_report() {
   local path="$1"
   local check status rest section detail icon
   [ -n "$path" ] || return 0
+  if [ -e "$path" ] && [ "${FORCE_REPORT:-0}" != "1" ]; then
+    echo "ERROR: report already exists: ${path} (pass --force to overwrite)" >&2
+    exit 2
+  fi
   {
     printf '# Email security check — %s\n\n' "$DOMAIN"
     printf -- '- **Date:** %s\n' "$DATE_V"
