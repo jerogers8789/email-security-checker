@@ -51,9 +51,18 @@ write_report() {
   local path="$1"
   local check status rest section detail icon
   [ -n "$path" ] || return 0
-  if [ -e "$path" ] && [ "${FORCE_REPORT:-0}" != "1" ]; then
-    echo "ERROR: report already exists: ${path} (pass --force to overwrite)" >&2
-    exit 2
+  if [ "${FORCE_REPORT:-0}" != "1" ]; then
+    if [ -L "$path" ] || [ -e "$path" ]; then
+      echo "ERROR: report already exists: ${path} (pass --force to overwrite)" >&2
+      exit 2
+    fi
+    set -C
+    if ! : >"$path"; then
+      set +C
+      echo "ERROR: could not create report: ${path}" >&2
+      exit 2
+    fi
+    set +C
   fi
   {
     printf '# Email security check — %s\n\n' "$DOMAIN"
@@ -85,8 +94,12 @@ write_report() {
 
 write_json() {
   local first=1 check status rest section detail
-  printf '{\n  "tool": "email-security-checker",\n  "domain": "%s",\n  "date": "%s",\n  "result": "%s",\n  "score": %d,\n  "score_raw": %d,\n  "score_cap": %d,\n  "dns_errors": %d,\n' \
-    "$(json_escape "$DOMAIN")" "$(json_escape "$DATE_V")" "$RESULT" "$SCORE" "$SCORE_RAW" "$SCORE_CAP" "$DNS_ERRORS"
+  local doh_json="false"
+  if [ "${DOH_USED:-0}" -eq 1 ]; then
+    doh_json="true"
+  fi
+  printf '{\n  "tool": "email-security-checker",\n  "domain": "%s",\n  "date": "%s",\n  "result": "%s",\n  "score": %d,\n  "score_raw": %d,\n  "score_cap": %d,\n  "dns_errors": %d,\n  "doh_fallback": %s,\n' \
+    "$(json_escape "$DOMAIN")" "$(json_escape "$DATE_V")" "$RESULT" "$SCORE" "$SCORE_RAW" "$SCORE_CAP" "$DNS_ERRORS" "$doh_json"
   printf '  "summary": {"pass": %d, "warn": %d, "fail": %d, "total": %d},\n  "checks": [\n' \
     "$PASS_COUNT" "$WARN_COUNT" "$FAIL_COUNT" "$TOTAL"
   for check in "${CHECKS[@]:-}"; do
@@ -117,6 +130,9 @@ finish_report() {
     say ""
     say "Summary: ${PASS_COUNT} passed, ${WARN_COUNT} warnings, ${FAIL_COUNT} failed — score ${SCORE}/100$(score_cap_note)"
     say "Result: ${RESULT_TEXT}"
+    if [ "${DOH_USED:-0}" -eq 1 ]; then
+      say "DNS-over-HTTPS fallback: one or more answers came from dns.google because the system resolver returned an empty response."
+    fi
     if [ -n "$REPORT" ]; then
       say "Report written to ${REPORT}"
     fi

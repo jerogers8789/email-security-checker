@@ -262,6 +262,10 @@ if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
       echo "That does not look like a DKIM selector: ${sel}" >&2
       exit 2
     fi
+    if [ $(( ${#sel} + 12 + ${#DOMAIN} )) -gt 253 ]; then
+      echo "DKIM selector ${sel} makes the query name longer than 253 characters" >&2
+      exit 2
+    fi
   done
 fi
 

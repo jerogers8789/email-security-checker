@@ -17,6 +17,6 @@ jobs:
       - name: Install shellcheck and dig
         run: sudo apt-get update && sudo apt-get install -y shellcheck dnsutils
       - name: Lint
-        run: shellcheck -x email-security-checker tests/mock-dig tests/mock-curl tests/test-checker.sh
+        run: shellcheck -x email-security-checker lib/*.sh tests/mock-dig tests/mock-curl tests/test-checker.sh
       - name: Test
         run: bash tests/test-checker.sh

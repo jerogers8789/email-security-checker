@@ -1,11 +1,14 @@
 # shellcheck shell=bash
 # Shared helpers for email-security-checker.
 
-CHECKER_VERSION="1.1.0"
+# CHECKER_VERSION and DNS_ERRORS are read by the CLI and report writer.
+# shellcheck disable=SC2034
+CHECKER_VERSION="1.1.1"
 
 PASS_COUNT=0
 WARN_COUNT=0
 FAIL_COUNT=0
+# shellcheck disable=SC2034
 DNS_ERRORS=0
 CHECKS=()
 SECTION=""

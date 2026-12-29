@@ -32,13 +32,10 @@ dns_query() {
   DNS_RECORDS=""
   name="$(tolower "${name%.}")"
 
-  if ! is_domain "$name" && [[ "$name" != _* ]]; then
-    # Allow underscore labels used by DMARC and DKIM names after a separate check.
-    if ! [[ "$name" =~ ^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)+$ ]]; then
-      DNS_STATUS="error:refusing to query an invalid DNS name"
-      DNS_ERRORS=$((DNS_ERRORS + 1))
-      return 0
-    fi
+  if [ "${#name}" -gt 253 ] || ! is_dns_name "$name"; then
+    DNS_STATUS="error:refusing to query an invalid DNS name"
+    DNS_ERRORS=$((DNS_ERRORS + 1))
+    return 0
   fi
 
   key="$(dns_cache_key "$type" "$name")"
@@ -68,6 +65,8 @@ dns_query() {
   if [ "$DNS_STATUS" = "empty-noerror" ]; then
     if doh_enabled; then
       dns_query_doh "$type" "$name"
+      # DOH_USED is read by the report writer.
+      # shellcheck disable=SC2034
       DOH_USED=1
     else
       DNS_STATUS="nodata"

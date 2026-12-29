@@ -40,7 +40,10 @@ def rsa_bits(der):
     spki, end = read_tlv(der, 0, 0x30)
     if end != len(der):
         raise ValueError("trailing data")
-    _alg, index = read_tlv(spki, 0, 0x30)
+    alg, index = read_tlv(spki, 0, 0x30)
+    # rsaEncryption OBJECT IDENTIFIER 1.2.840.113549.1.1.1
+    if b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" not in alg:
+        raise ValueError("not an RSA algorithm identifier")
     bitstr, index = read_tlv(spki, index, 0x03)
     if index != len(spki) or not bitstr or bitstr[0] != 0:
         raise ValueError("bad bit string")

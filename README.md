@@ -117,7 +117,7 @@ The CLI resolves its own path, including when invoked through a symlink, then so
 
 - DNS only. The tool does not send test mail, read message headers, or confirm that a provider is actually signing outbound mail.
 - DKIM selectors cannot be listed from DNS. A miss on the common selectors is not proof that DKIM is absent. Confirm the real selector from the mail provider or from a sent message's `DKIM-Signature` `s=` value.
-- SPF macros such as `%{d}` are detected and reported; they are not expanded.
+- SPF macros such as `%{d}` are reported as a warning. They are not expanded.
 - The DMARC tree walk is bounded to eight queries, matching RFC 9989. It does not implement the full public-suffix organizational-domain algorithm beyond that walk.
 - MTA-STS, TLS-RPT, BIMI, and mailbox anti-phishing settings are out of scope.
 - DNS answers can be cached. Re-check after a change and allow for TTL.
@@ -129,7 +129,7 @@ This is a read-only DNS inspection aid, not a security audit, penetration test, 
 ## Development
 
 ```bash
-shellcheck -x email-security-checker tests/mock-dig tests/mock-curl tests/test-checker.sh
+shellcheck -x email-security-checker lib/*.sh tests/mock-dig tests/mock-curl tests/test-checker.sh
 bash tests/test-checker.sh
 ```
 

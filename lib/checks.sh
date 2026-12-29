@@ -15,9 +15,19 @@ spf_terms() {
 spf_normalize() {
   local term="$1"
   case "$term" in
-    [+\-~?]*) term="${term:1}" ;;
+    +* | -* | '~'* | '?'*) term="${term:1}" ;;
   esac
   tolower "$term"
+}
+
+spf_note_warn() {
+  SPF_WARNINGS+=("$1")
+}
+
+spf_pop() {
+  local origin="$1"
+  SPF_STACK="${SPF_STACK% "${origin}"}"
+  SPF_STACK="${SPF_STACK% }"
 }
 
 spf_note_error() {
@@ -65,7 +75,9 @@ spf_walk() {
   local origin="$2"
   local term norm target valid
   local redirect=""
+  local redirect_count=0
   local saw_all=0
+  local saved_all saved_redirect included_all
 
   case " ${SPF_STACK} " in
     *" ${origin} "*)
@@ -82,19 +94,14 @@ spf_walk() {
       v=spf1) continue ;;
       all)
         if [ "$saw_all" -eq 0 ]; then
-          case "$term" in
-            +all | all) SPF_ALL="+all" ;;
-            -all) SPF_ALL="-all" ;;
-            '~all') SPF_ALL="~all" ;;
-            '?all') SPF_ALL="?all" ;;
-            *) SPF_ALL="+all" ;;
-          esac
-          # Qualifier was stripped for matching; recover it from the original term.
           case "$(tolower "$term")" in
             -all) SPF_ALL="-all" ;;
             '~all') SPF_ALL="~all" ;;
             '?all') SPF_ALL="?all" ;;
             +all | all) SPF_ALL="+all" ;;
+            *)
+              spf_note_error "Unrecognized SPF term: ${term}"
+              ;;
           esac
           saw_all=1
         fi
@@ -107,6 +114,8 @@ spf_walk() {
       a | a:* | a/* | mx | mx:* | mx/* | exists:*)
         SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
         ;;
+      ip4:* | ip6:* | exp=*)
+        ;;
       include:*)
         SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
         target="${norm#include:}"
@@ -114,7 +123,7 @@ spf_walk() {
         is_spf_target "$target"
         valid=$?
         if [ "$valid" -eq 2 ]; then
-          spf_note_error "SPF include uses a macro this checker does not expand: ${target}"
+          spf_note_warn "SPF include uses a macro this checker does not expand: ${target}"
           continue
         elif [ "$valid" -ne 0 ]; then
           spf_note_error "SPF include target is not a valid domain: ${target}"
@@ -128,23 +137,40 @@ spf_walk() {
           dns) spf_note_dns "Could not follow SPF include:${target} — ${DNS_STATUS#error:}" ;;
           missing) spf_note_error "SPF include:${target} has no SPF record" ;;
           duplicate) spf_note_error "SPF include:${target} publishes more than one SPF record" ;;
-          ok) spf_walk "$SPF_FETCH_RECORD" "$target" ;;
+          ok)
+            # An include does not supply the parent's default result (RFC 7208 section 4.6.2 / 5.2).
+            saved_all="$SPF_ALL"
+            saved_redirect="$SPF_REDIRECT"
+            spf_walk "$SPF_FETCH_RECORD" "$target"
+            included_all="$SPF_ALL"
+            SPF_ALL="$saved_all"
+            SPF_REDIRECT="$saved_redirect"
+            if [ "$included_all" = "+all" ]; then
+              spf_note_warn "Included SPF record at ${target} uses +all; that authorizes senders matched by the include, but it is not the parent record's default policy"
+            fi
+            ;;
         esac
         ;;
       redirect=*)
+        redirect_count=$((redirect_count + 1))
         redirect="${norm#redirect=}"
         redirect="${redirect%.}"
+        ;;
+      *)
+        spf_note_error "Unrecognized SPF term: ${term}"
         ;;
     esac
   done < <(spf_terms "$record")
 
-  if [ "$saw_all" -eq 0 ] && [ -n "$redirect" ]; then
+  if [ "$redirect_count" -gt 1 ]; then
+    spf_note_error "SPF record at ${origin} has more than one redirect= modifier"
+  elif [ "$saw_all" -eq 0 ] && [ -n "$redirect" ]; then
     SPF_REDIRECT="$redirect"
     SPF_LOOKUPS=$((SPF_LOOKUPS + 1))
     is_spf_target "$redirect"
     valid=$?
     if [ "$valid" -eq 2 ]; then
-      spf_note_error "SPF redirect uses a macro this checker does not expand: ${redirect}"
+      spf_note_warn "SPF redirect uses a macro this checker does not expand: ${redirect}"
     elif [ "$valid" -ne 0 ]; then
       spf_note_error "SPF redirect target is not a valid domain: ${redirect}"
     elif [ "$SPF_LOOKUPS" -le 10 ]; then
@@ -157,6 +183,7 @@ spf_walk() {
       esac
     fi
   fi
+  spf_pop "$origin"
 }
 
 check_mx() {
@@ -168,14 +195,24 @@ check_mx() {
     nxdomain) fail "Domain ${DOMAIN} does not exist in DNS (NXDOMAIN) — check the spelling" ;;
     nodata)
       local implicit=0
+      local addr_error=""
       dns_query A "$DOMAIN"
-      [ "$DNS_STATUS" = "ok" ] && implicit=1
-      if [ "$implicit" -eq 0 ]; then
+      case "$DNS_STATUS" in
+        ok) implicit=1 ;;
+        error:*) addr_error="$DNS_STATUS" ;;
+      esac
+      if [ "$implicit" -eq 0 ] && [ -z "$addr_error" ]; then
         dns_query AAAA "$DOMAIN"
-        [ "$DNS_STATUS" = "ok" ] && implicit=1
+        case "$DNS_STATUS" in
+          ok) implicit=1 ;;
+          error:*) addr_error="$DNS_STATUS" ;;
+        esac
       fi
       if [ "$implicit" -eq 1 ]; then
         warn "No MX records, but the domain has an address record. Receivers may fall back to that address as an implicit MX; publish explicit MX records if the domain receives mail"
+      elif [ -n "$addr_error" ]; then
+        DNS_STATUS="$addr_error"
+        dns_error_warn "implicit MX address records"
       else
         fail "No MX records and no address record — this domain cannot receive mail. If it should, publish the mail provider MX records; if it never sends or receives mail, publish a null MX (0 .) and a strict SPF/DMARC policy"
       fi
@@ -235,6 +272,7 @@ check_spf() {
   SPF_STACK=""
   SPF_HARD_ERRORS=()
   SPF_DNS_ERRORS=()
+  SPF_WARNINGS=()
   spf_walk "$spf" "$DOMAIN"
 
   if [ "${#SPF_HARD_ERRORS[@]}" -gt 0 ]; then
@@ -244,6 +282,11 @@ check_spf() {
   fi
   if [ "${#SPF_DNS_ERRORS[@]}" -gt 0 ]; then
     for err in "${SPF_DNS_ERRORS[@]}"; do
+      warn "$err"
+    done
+  fi
+  if [ "${#SPF_WARNINGS[@]}" -gt 0 ]; then
+    for err in "${SPF_WARNINGS[@]}"; do
       warn "$err"
     done
   fi
@@ -299,6 +342,27 @@ dkim_tag() {
   return 1
 }
 
+dkim_has_duplicate_tags() {
+  local record="$1"
+  local part key
+  local seen=" "
+  local IFS=';'
+  for part in $record; do
+    part="$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$part" ] || continue
+    case "$part" in
+      *=*)
+        key="$(tolower "$(printf '%s' "${part%%=*}" | sed 's/[[:space:]]*$//')")"
+        case "$seen" in
+          *" ${key} "*) return 0 ;;
+        esac
+        seen="${seen}${key} "
+        ;;
+    esac
+  done
+  return 1
+}
+
 check_one_dkim() {
   local sel="$1"
   local named="$2"
@@ -318,12 +382,31 @@ check_one_dkim() {
       ;;
   esac
 
-  rec="$(printf '%s\n' "$DNS_RECORDS" | grep -iE '(^|;)[[:space:]]*v=DKIM1|(^|;)[[:space:]]*[pk]=' | head -n1 || true)"
-  if [ -z "$rec" ]; then
+  local dkim_count
+  dkim_count="$(printf '%s\n' "$DNS_RECORDS" | grep -c . || true)"
+  case "$dkim_count" in '' | *[!0-9]*) dkim_count=0 ;; esac
+  if [ "$dkim_count" -gt 1 ]; then
+    fail "DKIM selector ${sel} has ${dkim_count} TXT records; RFC 6376 requires exactly one"
+    return 0
+  fi
+
+  rec="$(printf '%s\n' "$DNS_RECORDS" | head -n1)"
+  if ! printf '%s' "$rec" | grep -qiE '(^|;)[[:space:]]*v=|(^|;)[[:space:]]*[pk]='; then
     if [ "$named" -eq 1 ]; then
       fail "Named DKIM selector ${sel} has a TXT record that is not a DKIM key"
     fi
     return 0
+  fi
+
+  if dkim_has_duplicate_tags "$rec"; then
+    fail "DKIM selector ${sel} repeats a tag; the result is undefined"
+    return 0
+  fi
+  if dkim_tag "$rec" v >/dev/null; then
+    if [ "$(dkim_tag "$rec" v)" != "DKIM1" ]; then
+      fail "DKIM selector ${sel} has version $(dkim_tag "$rec" v), not DKIM1"
+      return 0
+    fi
   fi
 
   if ! dkim_tag "$rec" p >/dev/null; then
@@ -433,6 +516,12 @@ dmarc_parse_tags() {
   DMARC_TAGS_PCT=""
   DMARC_TAGS_T=""
   DMARC_TAGS_P_SET=0
+  DMARC_TAGS_SP_SET=0
+  DMARC_TAGS_NP_SET=0
+  DMARC_TAGS_PCT_SET=0
+  DMARC_TAGS_T_SET=0
+  DMARC_TAG_ERRORS=()
+  local seen=" "
   local IFS=';'
   for part in $record; do
     part="$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -443,14 +532,21 @@ dmarc_parse_tags() {
         value="${part#*=}"
         key="$(tolower "$(printf '%s' "$key" | sed 's/[[:space:]]*$//')")"
         value="$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$seen" in
+          *" ${key} "*) DMARC_TAG_ERRORS+=("DMARC tag ${key} is repeated") ;;
+        esac
+        seen="${seen}${key} "
+        if [ -z "$value" ]; then
+          DMARC_TAG_ERRORS+=("DMARC tag ${key}= is empty")
+        fi
         case "$key" in
           v) DMARC_TAGS_V="$value" ;;
           p) DMARC_TAGS_P="$value"; DMARC_TAGS_P_SET=1 ;;
-          sp) DMARC_TAGS_SP="$value" ;;
-          np) DMARC_TAGS_NP="$value" ;;
+          sp) DMARC_TAGS_SP="$value"; DMARC_TAGS_SP_SET=1 ;;
+          np) DMARC_TAGS_NP="$value"; DMARC_TAGS_NP_SET=1 ;;
           rua) DMARC_TAGS_RUA="$value" ;;
-          pct) DMARC_TAGS_PCT="$value" ;;
-          t) DMARC_TAGS_T="$value" ;;
+          pct) DMARC_TAGS_PCT="$value"; DMARC_TAGS_PCT_SET=1 ;;
+          t) DMARC_TAGS_T="$value"; DMARC_TAGS_T_SET=1 ;;
         esac
         ;;
     esac
@@ -469,15 +565,23 @@ valid_rua() {
   local uri addr
   local IFS=','
   [ -n "$list" ] || return 1
+  case "$list" in
+    ,* | *, | *,,*) return 1 ;;
+  esac
   for uri in $list; do
     uri="$(printf '%s' "$uri" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     case "$uri" in
       mailto:*)
         addr="${uri#mailto:}"
         addr="${addr%%\?*}"
+        addr="${addr%%!*}"
         [[ "$addr" =~ ^[^@[:space:]]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || return 1
         ;;
-      https://*) ;;
+      https://?*)
+        local host="${uri#https://}"
+        host="${host%%/*}"
+        [[ "$host" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || return 1
+        ;;
       *) return 1 ;;
     esac
   done
@@ -501,7 +605,7 @@ check_dmarc() {
   local count labels
 
   dmarc_records_at "$current"
-  if [ "$DMARC_LOOKUP_STATUS" = "error:"* ] || [[ "$DMARC_LOOKUP_STATUS" == error:* ]]; then
+  if [[ "$DMARC_LOOKUP_STATUS" == error:* ]]; then
     dns_error_warn "DMARC"
     say ""
     return 0
@@ -572,10 +676,16 @@ check_dmarc() {
     policy="$DMARC_TAGS_P"
   fi
 
-  if [ -n "$DMARC_TAGS_SP" ] && ! valid_dmarc_policy "$DMARC_TAGS_SP"; then
+  local tag_error
+  if [ "${#DMARC_TAG_ERRORS[@]}" -gt 0 ]; then
+    for tag_error in "${DMARC_TAG_ERRORS[@]}"; do
+      fail "$tag_error"
+    done
+  fi
+  if [ "$DMARC_TAGS_SP_SET" -eq 1 ] && ! valid_dmarc_policy "$DMARC_TAGS_SP"; then
     fail "DMARC subdomain policy sp=${DMARC_TAGS_SP} is not a standard value (none/quarantine/reject)"
   fi
-  if [ -n "$DMARC_TAGS_NP" ] && ! valid_dmarc_policy "$DMARC_TAGS_NP"; then
+  if [ "$DMARC_TAGS_NP_SET" -eq 1 ] && ! valid_dmarc_policy "$DMARC_TAGS_NP"; then
     fail "DMARC non-existent-subdomain policy np=${DMARC_TAGS_NP} is not a standard value (none/quarantine/reject)"
   fi
 
@@ -598,10 +708,15 @@ check_dmarc() {
     esac
   fi
 
+  # SECTION is read by record() in lib/common.sh.
+  # shellcheck disable=SC2034
   SECTION="DMARC reporting"
   if [ -n "$DMARC_TAGS_RUA" ]; then
     if valid_rua "$DMARC_TAGS_RUA"; then
       ok "Aggregate reports (rua) go to: ${DMARC_TAGS_RUA} — make sure someone actually reads them"
+      case "$DMARC_TAGS_RUA" in
+        *'!'*) warn "DMARC rua uses the legacy RFC 7489 mailto size limit; RFC 9989 removed that syntax" ;;
+      esac
     else
       fail "DMARC rua=${DMARC_TAGS_RUA} is not a mailto: or https: reporting URI"
     fi
@@ -609,14 +724,14 @@ check_dmarc() {
     warn "No rua reporting address — there is no visibility into who sends as this domain or what is failing. Add rua=mailto:dmarc@${DOMAIN} or a DMARC report service"
   fi
 
-  if [ -n "$DMARC_TAGS_PCT" ]; then
-    if [[ "$DMARC_TAGS_PCT" =~ ^[0-9]+$ ]] && [ "$DMARC_TAGS_PCT" -ge 0 ] && [ "$DMARC_TAGS_PCT" -le 100 ]; then
+  if [ "$DMARC_TAGS_PCT_SET" -eq 1 ]; then
+    if [[ "$DMARC_TAGS_PCT" =~ ^[0-9]{1,3}$ ]] && [ "$DMARC_TAGS_PCT" -le 100 ]; then
       warn "DMARC pct=${DMARC_TAGS_PCT} is a legacy RFC 7489 tag; RFC 9989 replaces it with t=y or t=n"
     else
       fail "DMARC pct=${DMARC_TAGS_PCT} is not an integer from 0 to 100"
     fi
   fi
-  if [ -n "$DMARC_TAGS_T" ]; then
+  if [ "$DMARC_TAGS_T_SET" -eq 1 ]; then
     case "$DMARC_TAGS_T" in
       y) warn "DMARC t=y — testing mode: receivers are asked to apply a policy one level below p/sp" ;;
       n) info "DMARC t=n — apply the published policy" ;;

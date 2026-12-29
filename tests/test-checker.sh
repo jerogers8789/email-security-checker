@@ -92,7 +92,7 @@ dmarc_help="$(bash "$CHECKER" dmarc --help)"
 check "dmarc help is specific" grep -q "RFC 9989" <<<"$dmarc_help"
 
 version_out="$(bash "$CHECKER" --version)"
-assert_eq "version" "email-security-checker 1.1.0" "$version_out"
+assert_eq "version" "email-security-checker 1.1.1" "$version_out"
 
 bash "$CHECKER" >/dev/null 2>&1
 assert_eq "missing domain exits 2" "2" "$?"
@@ -109,7 +109,7 @@ assert_eq "dotted selector is accepted" "0" "$?"
 
 ln -s "$CHECKER" "${WORKDIR}/checker-link"
 link_out="$(bash "${WORKDIR}/checker-link" --version)"
-assert_eq "symlink still finds libraries" "email-security-checker 1.1.0" "$link_out"
+assert_eq "symlink still finds libraries" "email-security-checker 1.1.1" "$link_out"
 
 # --- healthy domain ---
 GOOD="${WORKDIR}/good"
@@ -224,6 +224,15 @@ LOG="${WORKDIR}/dns.log"
 MOCK_DNS_LOG="$LOG" MOCK_DNS_DIR="$BUDGET" bash "$CHECKER" spf bad.example >/dev/null
 shared_queries="$(grep -c 'TXT shared.example' "$LOG" || true)"
 assert_eq "repeated include is cached" "1" "$shared_queries"
+repeat_out="$(MOCK_DNS_DIR="$BUDGET" bash "$CHECKER" spf bad.example)"
+repeat_rc=$?
+assert_eq "repeated include is not a loop" "0" "$repeat_rc"
+check "repeated include still passes" grep -q "ends in -all" <<<"$repeat_out"
+if grep -q "loop" <<<"$repeat_out"; then
+  check "repeated include is not reported as a loop" false
+else
+  check "repeated include is not reported as a loop" true
+fi
 
 BRANCH="${WORKDIR}/branch"
 includes=""
@@ -380,6 +389,7 @@ CURL_LOG="${WORKDIR}/curl.log"
 doh_out="$(EMAIL_CHECKER_DOH=1 MOCK_CURL_LOG="$CURL_LOG" MOCK_DNS_DIR="$DOH" bash "$CHECKER" spf example.com)"
 check "DoH fallback recovers an empty resolver answer" grep -q "ends in -all" <<<"$doh_out"
 check "DoH fallback called curl" grep -q "dns.google/resolve" "$CURL_LOG"
+check "DoH fallback is disclosed in the result" grep -q "dns.google" <<<"$doh_out"
 
 : >"$CURL_LOG"
 server_out="$(EMAIL_CHECKER_DOH=1 MOCK_CURL_LOG="$CURL_LOG" MOCK_DNS_DIR="$DOH" bash "$CHECKER" spf --server 127.0.0.1 example.com)"
@@ -411,6 +421,167 @@ if grep -q $'\033' <<<"$ctrl_out"; then
 else
   check "control characters are stripped from output" true
 fi
+
+# --- re-audit regressions ---
+LEAK="${WORKDIR}/leak"
+write_fixture "$LEAK" "TXT_bad.example" "NOERROR" '"v=spf1 include:a.example"'
+write_fixture "$LEAK" "TXT_a.example" "NOERROR" '"v=spf1 ip4:192.0.2.1 -all"'
+leak_out="$(run_checker "$LEAK" spf bad.example)"
+leak_rc=$?
+assert_eq "include without parent all exits 0" "0" "$leak_rc"
+check "included -all does not become the parent policy" grep -q "no 'all' mechanism" <<<"$leak_out"
+if grep -q "ends in -all" <<<"$leak_out"; then
+  check "parent is not scored as -all" false
+else
+  check "parent is not scored as -all" true
+fi
+
+LEAK_PLUS="${WORKDIR}/leak-plus"
+write_fixture "$LEAK_PLUS" "TXT_bad.example" "NOERROR" '"v=spf1 include:a.example"'
+write_fixture "$LEAK_PLUS" "TXT_a.example" "NOERROR" '"v=spf1 +all"'
+plus_leak="$(run_checker "$LEAK_PLUS" spf bad.example)"
+plus_leak_rc=$?
+assert_eq "included +all does not fail the parent as +all" "0" "$plus_leak_rc"
+if grep -q "SPF uses +all" <<<"$plus_leak"; then
+  check "parent is not failed as +all" false
+else
+  check "parent is not failed as +all" true
+fi
+
+DIAMOND="${WORKDIR}/diamond"
+write_fixture "$DIAMOND" "TXT_bad.example" "NOERROR" '"v=spf1 include:left.example include:right.example -all"'
+write_fixture "$DIAMOND" "TXT_left.example" "NOERROR" '"v=spf1 include:shared.example -all"'
+write_fixture "$DIAMOND" "TXT_right.example" "NOERROR" '"v=spf1 include:shared.example -all"'
+write_fixture "$DIAMOND" "TXT_shared.example" "NOERROR" '"v=spf1 -all"'
+diamond_out="$(run_checker "$DIAMOND" spf bad.example)"
+diamond_rc=$?
+assert_eq "diamond include exits 0" "0" "$diamond_rc"
+check "diamond include passes" grep -q "ends in -all" <<<"$diamond_out"
+if grep -q "loop" <<<"$diamond_out"; then
+  check "diamond include is not a loop" false
+else
+  check "diamond include is not a loop" true
+fi
+
+CYCLE="${WORKDIR}/cycle"
+write_fixture "$CYCLE" "TXT_bad.example" "NOERROR" '"v=spf1 include:loop.example -all"'
+write_fixture "$CYCLE" "TXT_loop.example" "NOERROR" '"v=spf1 include:bad.example -all"'
+cycle_out="$(run_checker "$CYCLE" spf bad.example)"
+check "true include cycle still fails" grep -q "loop" <<<"$cycle_out"
+
+DUP_REDIR="${WORKDIR}/dup-redir"
+write_fixture "$DUP_REDIR" "TXT_bad.example" "NOERROR" '"v=spf1 redirect=bad.example redirect=good.example"'
+write_fixture "$DUP_REDIR" "TXT_good.example" "NOERROR" '"v=spf1 -all"'
+dup_redir_out="$(run_checker "$DUP_REDIR" spf bad.example)"
+dup_redir_rc=$?
+assert_eq "duplicate redirect exits 1" "1" "$dup_redir_rc"
+check "duplicate redirect fails" grep -q "more than one redirect" <<<"$dup_redir_out"
+
+BAD_TERM="${WORKDIR}/bad-term"
+write_fixture "$BAD_TERM" "TXT_bad.example" "NOERROR" '"v=spf1 ++all nonsense -all"'
+bad_term_out="$(run_checker "$BAD_TERM" spf bad.example)"
+check "unrecognized SPF terms fail" grep -q "Unrecognized SPF term" <<<"$bad_term_out"
+
+MACRO="${WORKDIR}/macro"
+write_fixture "$MACRO" "TXT_bad.example" "NOERROR" '"v=spf1 include:%{d}.example -all"'
+macro_out="$(run_checker "$MACRO" spf bad.example)"
+macro_rc=$?
+assert_eq "SPF macro exits 0" "0" "$macro_rc"
+check "SPF macro warns rather than fails" grep -q "macro this checker does not expand" <<<"$macro_out"
+
+MX_FAIL="${WORKDIR}/mx-fail"
+nodata "$MX_FAIL" "MX_example.com"
+nodata "$MX_FAIL" "A_example.com"
+write_fixture "$MX_FAIL" "AAAA_example.com" "SERVFAIL"
+write_fixture "$MX_FAIL" "TXT_example.com" "NOERROR" '"v=spf1 -all"'
+write_fixture "$MX_FAIL" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; rua=mailto:dmarc@example.com"'
+write_fixture "$MX_FAIL" "TXT_selector1._domainkey.example.com" "NOERROR" "\"v=DKIM1; k=rsa; p=${RSA2048}\""
+for sel in google selector2 default k1 s1 s2; do
+  nodata "$MX_FAIL" "TXT_${sel}._domainkey.example.com"
+done
+mx_fail_out="$(run_checker "$MX_FAIL" example.com)"
+mx_fail_rc=$?
+assert_eq "implicit MX SERVFAIL exits 3" "3" "$mx_fail_rc"
+check "implicit MX SERVFAIL is could-not-check" grep -q "Could not check implicit MX" <<<"$mx_fail_out"
+if grep -q "cannot receive mail" <<<"$mx_fail_out"; then
+  check "implicit MX SERVFAIL is not treated as no mail" false
+else
+  check "implicit MX SERVFAIL is not treated as no mail" true
+fi
+
+DMARC_HTTPS="${WORKDIR}/dmarc-https"
+write_fixture "$DMARC_HTTPS" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; rua=https://"'
+https_out="$(run_checker "$DMARC_HTTPS" dmarc example.com)"
+check "rua=https:// with no host fails" grep -q "not a mailto: or https: reporting URI" <<<"$https_out"
+
+DMARC_COMMA="${WORKDIR}/dmarc-comma"
+write_fixture "$DMARC_COMMA" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; rua=mailto:dmarc@example.com,"'
+comma_out="$(run_checker "$DMARC_COMMA" dmarc example.com)"
+check "trailing rua comma fails" grep -q "not a mailto: or https: reporting URI" <<<"$comma_out"
+
+DMARC_EMPTY="${WORKDIR}/dmarc-empty"
+write_fixture "$DMARC_EMPTY" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; sp=; np=; pct=; t=; rua=mailto:dmarc@example.com"'
+empty_out="$(run_checker "$DMARC_EMPTY" dmarc example.com)"
+check "empty sp= fails" grep -q "DMARC tag sp= is empty" <<<"$empty_out"
+check "empty t= fails" grep -q "DMARC tag t= is empty" <<<"$empty_out"
+
+DMARC_DUPTAG="${WORKDIR}/dmarc-duptag"
+write_fixture "$DMARC_DUPTAG" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=none; p=reject; rua=mailto:dmarc@example.com"'
+duptag_out="$(run_checker "$DMARC_DUPTAG" dmarc example.com)"
+check "duplicate DMARC p tag fails" grep -q "DMARC tag p is repeated" <<<"$duptag_out"
+
+DMARC_BIGPCT="${WORKDIR}/dmarc-bigpct"
+write_fixture "$DMARC_BIGPCT" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; pct=999999999999999999999; rua=mailto:dmarc@example.com"'
+bigpct_err="${WORKDIR}/bigpct.err"
+run_checker "$DMARC_BIGPCT" dmarc example.com >"${WORKDIR}/bigpct.out" 2>"$bigpct_err"
+check "oversized pct fails" grep -q "not an integer from 0 to 100" "${WORKDIR}/bigpct.out"
+if grep -q "integer expression expected" "$bigpct_err"; then
+  check "oversized pct does not print a Bash integer error" false
+else
+  check "oversized pct does not print a Bash integer error" true
+fi
+
+DMARC_LEGACY="${WORKDIR}/dmarc-legacy"
+write_fixture "$DMARC_LEGACY" "TXT__dmarc.example.com" "NOERROR" '"v=DMARC1; p=reject; rua=mailto:dmarc@example.com!10m"'
+legacy_out="$(run_checker "$DMARC_LEGACY" dmarc example.com)"
+legacy_rc=$?
+assert_eq "legacy mailto size limit exits 0" "0" "$legacy_rc"
+check "legacy mailto size limit warns" grep -q "legacy RFC 7489 mailto size limit" <<<"$legacy_out"
+
+DKIM_TWO="${WORKDIR}/dkim-two"
+write_fixture "$DKIM_TWO" "TXT_selector1._domainkey.example.com" "NOERROR" \
+  "\"v=DKIM1; k=rsa; p=${RSA2048}\"" "\"v=DKIM1; k=rsa; p=${RSA2048}\""
+for sel in google selector2 default k1 s1 s2; do
+  nodata "$DKIM_TWO" "TXT_${sel}._domainkey.example.com"
+done
+two_out="$(run_checker "$DKIM_TWO" dkim example.com)"
+check "two DKIM TXT records fail" grep -q "TXT records" <<<"$two_out"
+
+DKIM_V2="${WORKDIR}/dkim-v2"
+write_fixture "$DKIM_V2" "TXT_selector1._domainkey.example.com" "NOERROR" "\"v=DKIM2; k=rsa; p=${RSA2048}\""
+for sel in google selector2 default k1 s1 s2; do
+  nodata "$DKIM_V2" "TXT_${sel}._domainkey.example.com"
+done
+v2_out="$(run_checker "$DKIM_V2" dkim example.com)"
+check "DKIM v=DKIM2 fails" grep -q "not DKIM1" <<<"$v2_out"
+
+DKIM_DUPP="${WORKDIR}/dkim-dupp"
+write_fixture "$DKIM_DUPP" "TXT_selector1._domainkey.example.com" "NOERROR" "\"v=DKIM1; k=rsa; p=${RSA2048}; p=${RSA2048}\""
+for sel in google selector2 default k1 s1 s2; do
+  nodata "$DKIM_DUPP" "TXT_${sel}._domainkey.example.com"
+done
+dupp_out="$(run_checker "$DKIM_DUPP" dkim example.com)"
+check "duplicate DKIM p tag fails" grep -q "repeats a tag" <<<"$dupp_out"
+
+long_sel="$(python3 -c 'print("a"*243)')"
+bash "$CHECKER" dkim --dkim-selector "$long_sel" example.com >/dev/null 2>&1
+assert_eq "overlong DKIM query name exits 2" "2" "$?"
+
+dangling="${WORKDIR}/dangling.md"
+ln -s "${WORKDIR}/missing-target.md" "$dangling"
+run_checker "$GOOD" --report "$dangling" example.com >/dev/null 2>&1
+assert_eq "dangling report symlink is refused" "2" "$?"
+check "dangling symlink target was not created" test ! -e "${WORKDIR}/missing-target.md"
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 [ "$FAILED" -eq 0 ]
