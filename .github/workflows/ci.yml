@@ -1,0 +1,22 @@
+name: lint-and-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck and dig
+        run: sudo apt-get update && sudo apt-get install -y shellcheck dnsutils
+      - name: Lint
+        run: shellcheck -x email-security-checker lib/*.sh tests/mock-dig tests/mock-curl tests/test-checker.sh
+      - name: Test
+        run: bash tests/test-checker.sh

@@ -1,0 +1,4 @@
+# Generated check output
+*.report.md
+email.md
+/tmp/

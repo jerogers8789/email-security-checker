@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Offline curl stand-in for DNS-over-HTTPS tests.
+set -u
+if [ -n "${MOCK_CURL_LOG:-}" ]; then
+  printf 'curl %s\n' "$*" >>"$MOCK_CURL_LOG"
+fi
+if [ "${MOCK_CURL_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
+# Return a TXT answer for any DoH query so the fallback path is observable.
+printf '%s\n' '{"Status":0,"Answer":[{"name":"example.com.","type":16,"TTL":300,"data":"\"v=spf1 -all\""}]}'
