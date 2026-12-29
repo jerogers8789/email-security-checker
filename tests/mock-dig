@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Offline dig stand-in. Reads fixtures from MOCK_DNS_DIR.
+# Fixture file name: TYPE_name  (name lowercased, trailing dot stripped)
+# First line is the DNS status (NOERROR, NXDOMAIN, SERVFAIL, REFUSED).
+# Remaining lines are answer records as dig would print them after the type.
+# A line starting with SOA: is written to the authority section.
+
+set -u
+
+if [ -z "${MOCK_DNS_DIR:-}" ]; then
+  echo "MOCK_DNS_DIR is not set" >&2
+  exit 1
+fi
+
+type=""
+name=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" -eq 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    -p)
+      skip_next=1
+      ;;
+    +* | @*) ;;
+    MX | TXT | A | AAAA | SOA | CNAME)
+      type="$arg"
+      ;;
+    *)
+      if [ -n "$type" ] && [ -z "$name" ]; then
+        name="$arg"
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$type" ] || [ -z "$name" ]; then
+  echo "mock-dig: could not parse query: $*" >&2
+  exit 1
+fi
+
+name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+name="${name%.}"
+fixture="${MOCK_DNS_DIR}/${type}_${name}"
+
+status="NOERROR"
+answers=""
+authority=""
+if [ -f "$fixture" ]; then
+  status="$(head -n1 "$fixture")"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      SOA:*)
+        authority="${authority}${name}. 300 IN SOA ${line#SOA:}"$'\n'
+        ;;
+      *)
+        answers="${answers}${name}. 300 IN ${type} ${line}"$'\n'
+        ;;
+    esac
+  done < <(tail -n +2 "$fixture")
+else
+  # Missing fixture means the name exists but has no records of this type.
+  status="NOERROR"
+  authority="${name}. 300 IN SOA ns.example.com. hostmaster.example.com. 1 7200 3600 1209600 300"$'\n'
+fi
+
+answer_count=0
+if [ -n "$answers" ]; then
+  answer_count="$(printf '%s' "$answers" | grep -c . || true)"
+fi
+authority_count=0
+if [ -n "$authority" ]; then
+  authority_count="$(printf '%s' "$authority" | grep -c . || true)"
+fi
+
+printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n' "$status"
+printf ';; flags: qr rd ra; QUERY: 1, ANSWER: %s, AUTHORITY: %s, ADDITIONAL: 0\n\n' "$answer_count" "$authority_count"
+if [ -n "$answers" ]; then
+  printf ';; ANSWER SECTION:\n%s\n' "$answers"
+fi
+if [ -n "$authority" ]; then
+  printf ';; AUTHORITY SECTION:\n%s\n' "$authority"
+fi

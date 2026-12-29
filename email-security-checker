@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# email-security-checker — read-only SPF, DKIM, and DMARC checks for a domain.
+#
+# Queries public DNS and reports PASS/WARN/FAIL with a score.
+# It changes nothing and sends no mail.
+
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+. "${ROOT}/lib/common.sh"
+# shellcheck source=lib/dns.sh
+. "${ROOT}/lib/dns.sh"
+# shellcheck source=lib/checks.sh
+. "${ROOT}/lib/checks.sh"
+# shellcheck source=lib/report.sh
+. "${ROOT}/lib/report.sh"
+
+usage() {
+  cat <<'EOF'
+email-security-checker — read-only SPF, DKIM, and DMARC checks
+
+Usage:
+  email-security-checker [options] <domain>
+  email-security-checker <command> [options] <domain>
+
+Commands:
+  all      Check MX, SPF, DKIM, and DMARC (default)
+  spf      Check the SPF record only
+  dkim     Check DKIM public keys only
+  dmarc    Check the DMARC policy and reporting only
+
+SPF looks for exactly one v=spf1 TXT record, the ending mechanism
+(+all, ?all, ~all, -all), the deprecated ptr mechanism, and the
+10-DNS-lookup limit, including nested include: and redirect= lookups.
+
+DKIM looks for public keys under common selectors (google, selector1,
+selector2, default, k1, s1, s2) and any --dkim-selector you pass.
+Selectors cannot be listed from DNS, so "no key found" means "not
+under the selectors tried." A selector you name that does not resolve
+is a FAIL; a discovery miss is a WARN. Empty p= is treated as a
+revoked key. A short public key is flagged as probably 1024-bit.
+
+DMARC looks for exactly one v=DMARC1 TXT record at _dmarc.<domain>,
+the p= policy (none, quarantine, reject), rua reporting, pct rollout,
+and the optional sp= subdomain policy.
+
+Options:
+  --dkim-selector NAME   Extra DKIM selector to try (repeatable)
+  --server RESOLVER      Query this DNS resolver instead of the system default
+  --port PORT            Resolver port (useful with a local test resolver)
+  --json                 Print machine-readable JSON
+  --report FILE          Also write a Markdown report
+  --version              Print the version
+  -h, --help             Show this help
+
+If the system resolver returns an empty NOERROR with no SOA, the
+checker retries the lookup over DNS-over-HTTPS. Tests disable that
+fallback so they stay offline.
+
+Exit codes:
+  0  no check failed
+  1  at least one check failed
+  2  bad usage
+
+Examples:
+  email-security-checker example.com
+  email-security-checker spf example.com
+  email-security-checker dkim --dkim-selector selector1 example.com
+  email-security-checker dmarc --json example.com
+  email-security-checker example.com --server 8.8.8.8 --report email.md
+EOF
+}
+
+COMMAND="all"
+DOMAIN=""
+REPORT=""
+CUSTOM_SELECTORS=()
+DNS_SERVER=""
+DNS_PORT=""
+
+need_value() {
+  if [ $# -lt 2 ] || [ -z "${2}" ]; then
+    echo "ERROR: ${1} needs a value" >&2
+    exit 2
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    all | spf | dkim | dmarc)
+      if [ "$COMMAND" != "all" ] && [ "$COMMAND" != "$1" ]; then
+        echo "ERROR: only one command is allowed" >&2
+        exit 2
+      fi
+      COMMAND="$1"
+      shift
+      ;;
+    --json)
+      FORMAT="json"
+      shift
+      ;;
+    --report)
+      need_value "$@"
+      REPORT="$2"
+      shift 2
+      ;;
+    --report=*)
+      REPORT="${1#--report=}"
+      if [ -z "$REPORT" ]; then
+        echo "ERROR: --report needs a filename" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --dkim-selector)
+      need_value "$@"
+      CUSTOM_SELECTORS+=("$2")
+      shift 2
+      ;;
+    --dkim-selector=*)
+      CUSTOM_SELECTORS+=("${1#--dkim-selector=}")
+      shift
+      ;;
+    --server)
+      need_value "$@"
+      DNS_SERVER="$2"
+      shift 2
+      ;;
+    --server=*)
+      DNS_SERVER="${1#--server=}"
+      shift
+      ;;
+    --port)
+      need_value "$@"
+      DNS_PORT="$2"
+      shift 2
+      ;;
+    --port=*)
+      DNS_PORT="${1#--port=}"
+      shift
+      ;;
+    --version)
+      printf 'email-security-checker %s\n' "$CHECKER_VERSION"
+      exit 0
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $1 (try --help)" >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$DOMAIN" ]; then
+        echo "Unexpected extra argument: $1 (try --help)" >&2
+        exit 2
+      fi
+      DOMAIN="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$DOMAIN" ]; then
+  echo "Usage: email-security-checker [spf|dkim|dmarc] [options] <domain>" >&2
+  echo "Try --help for details." >&2
+  exit 2
+fi
+
+DOMAIN="$(tolower "$DOMAIN")"
+DOMAIN="${DOMAIN%.}"
+if ! is_domain "$DOMAIN"; then
+  echo "That does not look like a domain name: ${DOMAIN}" >&2
+  exit 2
+fi
+
+if [ "${#CUSTOM_SELECTORS[@]}" -gt 0 ]; then
+  for sel in "${CUSTOM_SELECTORS[@]}"; do
+    if ! is_selector "$sel"; then
+      echo "That does not look like a DKIM selector: ${sel}" >&2
+      exit 2
+    fi
+  done
+fi
+
+if [ -n "$DNS_PORT" ]; then
+  case "$DNS_PORT" in
+    '' | *[!0-9]*)
+      echo "--port must be a number: ${DNS_PORT}" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$DNS_PORT" -lt 1 ] || [ "$DNS_PORT" -gt 65535 ]; then
+    echo "--port out of range: ${DNS_PORT}" >&2
+    exit 2
+  fi
+fi
+
+if [ -n "$DNS_SERVER" ] && ! printf '%s' "$DNS_SERVER" | grep -qE '^[A-Za-z0-9.:-]+$'; then
+  echo "That does not look like a resolver address: ${DNS_SERVER}" >&2
+  exit 2
+fi
+
+if ! have dig; then
+  echo "ERROR: dig is required (install dnsutils or bind-utils)" >&2
+  exit 2
+fi
+
+DATE_V="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+say "Email security check — ${DOMAIN} — ${DATE_V}"
+if [ -n "$DNS_SERVER" ]; then
+  say "(querying resolver ${DNS_SERVER}${DNS_PORT:+ port ${DNS_PORT}} instead of the system default)"
+fi
+say ""
+
+case "$COMMAND" in
+  all)
+    check_mx
+    check_spf
+    check_dkim
+    check_dmarc
+    ;;
+  spf) check_spf ;;
+  dkim) check_dkim ;;
+  dmarc) check_dmarc ;;
+esac
+
+finish_report
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  exit 1
+fi
+exit 0

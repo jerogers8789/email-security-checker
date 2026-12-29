@@ -1,0 +1,17 @@
+name: lint-and-test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Lint
+        run: shellcheck -x email-security-checker tests/mock-dig tests/test-checker.sh
+      - name: Test
+        run: bash tests/test-checker.sh
